@@ -852,6 +852,58 @@ impl LlmProvider for OpenAIProvider {
 
 // ── Anthropic Provider ────────────────────────────────────────────────────────
 
+/// Whether an Anthropic model still accepts the `temperature` sampling parameter.
+///
+/// Claude Opus 4.7 and every later model (Opus 4.8/5/5.5, Sonnet 5/5.5, Haiku 5.5,
+/// Fable, Mythos) reject `temperature`/`top_p`/`top_k` with HTTP 400. Only the
+/// Claude 3.x family and Claude 4.0–4.6 models accept them, so this is an
+/// allowlist: unknown or future model IDs default to omitting the parameter.
+fn anthropic_accepts_temperature(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    // Tolerate provider-style prefixes such as `anthropic.` or `us.anthropic.`.
+    let m = m.rsplit('.').next().unwrap_or(&m);
+    if m.starts_with("claude-3") {
+        return true;
+    }
+    let mut parts = m.split('-');
+    if parts.next() != Some("claude") {
+        return false;
+    }
+    if !matches!(parts.next(), Some("opus" | "sonnet" | "haiku")) {
+        return false;
+    }
+    let Some(major) = parts.next().and_then(|p| p.parse::<u32>().ok()) else {
+        return false;
+    };
+    match major {
+        0..=3 => true,
+        // `claude-sonnet-4`, a dated snapshot like `claude-sonnet-4-20250514`
+        // (8-digit date, not a minor version), or minor versions 4.0–4.6.
+        4 => parts
+            .next()
+            .is_none_or(|p| p.len() >= 8 || p.parse::<u32>().is_ok_and(|minor| minor <= 6)),
+        _ => false,
+    }
+}
+
+/// Concatenate every `text` block of a Messages API response.
+///
+/// Newer models return `thinking` blocks before the answer, so `content[0]`
+/// is not necessarily the text.
+fn anthropic_response_text(data: &Value) -> String {
+    data["content"]
+        .as_array()
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter(|b| b["type"].as_str() == Some("text"))
+                .filter_map(|b| b["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .unwrap_or_default()
+}
+
 /// Anthropic provider (Claude).
 pub struct AnthropicProvider {
     client: Client,
@@ -923,9 +975,12 @@ impl LlmProvider for AnthropicProvider {
         let mut body = json!({
             "model": self.model,
             "messages": msgs,
-            "temperature": temp,
             "max_tokens": max_tok,
         });
+
+        if anthropic_accepts_temperature(&self.model) {
+            body["temperature"] = json!(temp);
+        }
 
         if let Some(sys) = system {
             body["system"] = Value::String(sys.to_string());
@@ -961,8 +1016,7 @@ impl LlmProvider for AnthropicProvider {
                         .json()
                         .await
                         .map_err(|e| ContribError::Llm(format!("Anthropic JSON parse: {}", e)))?;
-                    let text = data["content"][0]["text"].as_str().unwrap_or("");
-                    return Ok(text.to_string());
+                    return Ok(anthropic_response_text(&data));
                 }
                 if !is_retryable_status(status.as_u16()) {
                     let data: Value = response.json().await.unwrap_or(Value::Null);
@@ -1387,6 +1441,62 @@ pub fn create_llm_provider_raw(config: &LlmConfig) -> Result<Box<dyn LlmProvider
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_anthropic_accepts_temperature_legacy_models() {
+        for m in [
+            "claude-3-5-sonnet-20241022",
+            "claude-3-haiku-20240307",
+            "claude-sonnet-4",
+            "claude-sonnet-4-20250514",
+            "claude-opus-4-1",
+            "claude-sonnet-4-5",
+            "claude-haiku-4-5",
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+            "anthropic.claude-sonnet-4-6",
+        ] {
+            assert!(
+                anthropic_accepts_temperature(m),
+                "{m} should accept temperature"
+            );
+        }
+    }
+
+    #[test]
+    fn test_anthropic_rejects_temperature_current_models() {
+        for m in [
+            "claude-opus-4-7",
+            "claude-opus-4-8",
+            "claude-opus-5",
+            "claude-opus-5-5",
+            "claude-sonnet-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+            "claude-mythos-5-2",
+            "opus-55",
+            "",
+        ] {
+            assert!(
+                !anthropic_accepts_temperature(m),
+                "{m} should omit temperature"
+            );
+        }
+    }
+
+    #[test]
+    fn test_anthropic_response_text_skips_thinking_blocks() {
+        let data = json!({
+            "content": [
+                { "type": "thinking", "thinking": "" },
+                { "type": "text", "text": "Hello" },
+                { "type": "text", "text": ", world" }
+            ]
+        });
+        assert_eq!(anthropic_response_text(&data), "Hello, world");
+        assert_eq!(anthropic_response_text(&json!({})), "");
+    }
 
     #[test]
     fn test_chat_message_constructors() {
