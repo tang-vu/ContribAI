@@ -17,6 +17,13 @@ pub async fn run_run(
 ) -> anyhow::Result<()> {
     print_banner();
     let mut config = load_config(config_path)?;
+    // Resolve the search scope up front so a malformed --stars fails before
+    // any client is created or any API call is made.
+    let criteria = contribai::github::discovery::criteria_with_overrides(
+        &config.discovery,
+        language.as_deref(),
+        stars.as_deref(),
+    )?;
     let effective_dry_run = dry_run || !submit;
     let effective_mode = if submit { "build" } else { "plan" };
 
@@ -79,7 +86,7 @@ pub async fn run_run(
     pipeline.set_approve_high_risk(approve);
     pipeline.enable_external_writes(submit);
 
-    let result = pipeline.run(None, effective_dry_run).await?;
+    let result = pipeline.run(Some(&criteria), effective_dry_run).await?;
     print_result(&result, effective_dry_run);
     Ok(())
 }
