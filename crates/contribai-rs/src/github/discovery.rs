@@ -9,8 +9,72 @@ use tracing::{debug, info};
 
 use super::client::GitHubClient;
 use crate::core::config::DiscoveryConfig;
-use crate::core::error::Result;
+use crate::core::error::{ContribError, Result};
 use crate::core::models::{DiscoveryCriteria, Repository};
+
+/// Discovery criteria built from the `discovery:` section of the config.
+///
+/// This is what search-based runs use when the caller supplies no criteria
+/// of its own, so the configured languages, star range and result cap apply.
+pub fn criteria_from_config(config: &DiscoveryConfig) -> DiscoveryCriteria {
+    DiscoveryCriteria {
+        languages: config.languages.clone(),
+        stars_min: config.stars_min,
+        stars_max: config.stars_max,
+        max_results: config.max_results,
+        min_last_activity_days: 30,
+        require_contributing_guide: false,
+        topics: Vec::new(),
+        exclude_repos: Vec::new(),
+        sort: None,
+        page: None,
+    }
+}
+
+/// Discovery criteria for one run: the config, narrowed by CLI overrides.
+///
+/// `language` replaces the configured language list with a single language.
+/// `stars` replaces the configured star range and must look like `MIN-MAX`
+/// (for example `100-5000`). Malformed overrides are rejected rather than
+/// silently ignored.
+pub fn criteria_with_overrides(
+    config: &DiscoveryConfig,
+    language: Option<&str>,
+    stars: Option<&str>,
+) -> Result<DiscoveryCriteria> {
+    let mut criteria = criteria_from_config(config);
+    if let Some(language) = language {
+        let language = language.trim();
+        if language.is_empty() {
+            return Err(ContribError::Config(
+                "--language must name a language".to_string(),
+            ));
+        }
+        criteria.languages = vec![language.to_string()];
+    }
+    if let Some(stars) = stars {
+        let (min, max) = parse_star_range(stars)?;
+        criteria.stars_min = min;
+        criteria.stars_max = max;
+    }
+    Ok(criteria)
+}
+
+/// Parse a star range such as `100-5000` into `(min, max)`.
+pub fn parse_star_range(value: &str) -> Result<(i64, i64)> {
+    let invalid = || {
+        ContribError::Config(format!(
+            "invalid star range {value:?}: expected MIN-MAX, for example 100-5000"
+        ))
+    };
+    let (min, max) = value.trim().split_once('-').ok_or_else(invalid)?;
+    let min: i64 = min.trim().parse().map_err(|_| invalid())?;
+    let max: i64 = max.trim().parse().map_err(|_| invalid())?;
+    if min < 0 || min > max {
+        return Err(invalid());
+    }
+    Ok((min, max))
+}
 
 /// Discover contribution-friendly open source repositories.
 pub struct RepoDiscovery<'a> {
@@ -27,7 +91,7 @@ impl<'a> RepoDiscovery<'a> {
     ///
     /// Pipeline: search → filter → prioritize → return top N.
     pub async fn discover(&self, criteria: Option<&DiscoveryCriteria>) -> Result<Vec<Repository>> {
-        let default_criteria = self.criteria_from_config();
+        let default_criteria = criteria_from_config(self.config);
         let criteria = criteria.unwrap_or(&default_criteria);
 
         // Search GitHub — use sort/page from criteria for variety
@@ -48,21 +112,6 @@ impl<'a> RepoDiscovery<'a> {
 
         // Return top N
         Ok(repos.into_iter().take(criteria.max_results).collect())
-    }
-
-    fn criteria_from_config(&self) -> DiscoveryCriteria {
-        DiscoveryCriteria {
-            languages: self.config.languages.clone(),
-            stars_min: self.config.stars_min,
-            stars_max: self.config.stars_max,
-            max_results: self.config.max_results,
-            min_last_activity_days: 30,
-            require_contributing_guide: false,
-            topics: Vec::new(),
-            exclude_repos: Vec::new(),
-            sort: None,
-            page: None,
-        }
     }
 
     /// Build and execute GitHub search query.
@@ -269,5 +318,67 @@ mod tests {
         scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
         assert_eq!(scored[0].1, "sweet"); // 500 stars wins
+    }
+
+    fn php_config() -> DiscoveryConfig {
+        DiscoveryConfig {
+            languages: vec!["php".into(), "java".into()],
+            stars_min: 300,
+            stars_max: 6000,
+            max_results: 4,
+            ..DiscoveryConfig::default()
+        }
+    }
+
+    #[test]
+    fn test_criteria_from_config_uses_configured_scope() {
+        let criteria = criteria_from_config(&php_config());
+
+        assert_eq!(criteria.languages, vec!["php", "java"]);
+        assert_eq!((criteria.stars_min, criteria.stars_max), (300, 6000));
+        assert_eq!(criteria.max_results, 4);
+    }
+
+    #[test]
+    fn test_criteria_without_overrides_match_config() {
+        let config = php_config();
+        let criteria = criteria_with_overrides(&config, None, None).unwrap();
+
+        assert_eq!(criteria.languages, vec!["php", "java"]);
+        assert_eq!((criteria.stars_min, criteria.stars_max), (300, 6000));
+    }
+
+    #[test]
+    fn test_cli_overrides_narrow_the_configured_scope() {
+        let config = php_config();
+        let criteria =
+            criteria_with_overrides(&config, Some(" typescript "), Some("100-5000")).unwrap();
+
+        assert_eq!(criteria.languages, vec!["typescript"]);
+        assert_eq!((criteria.stars_min, criteria.stars_max), (100, 5000));
+        // Everything not overridden still comes from the config.
+        assert_eq!(criteria.max_results, 4);
+    }
+
+    #[test]
+    fn test_empty_language_override_is_rejected() {
+        assert!(criteria_with_overrides(&php_config(), Some("  "), None).is_err());
+    }
+
+    #[test]
+    fn test_parse_star_range_accepts_min_max() {
+        assert_eq!(parse_star_range("100-5000").unwrap(), (100, 5000));
+        assert_eq!(parse_star_range(" 0 - 10 ").unwrap(), (0, 10));
+        assert_eq!(parse_star_range("50-50").unwrap(), (50, 50));
+    }
+
+    #[test]
+    fn test_parse_star_range_rejects_malformed_values() {
+        for value in ["", "100", "abc-def", "5000-100", "-5-10", "100-", "1e3-2e3"] {
+            assert!(
+                parse_star_range(value).is_err(),
+                "{value:?} should be rejected"
+            );
+        }
     }
 }

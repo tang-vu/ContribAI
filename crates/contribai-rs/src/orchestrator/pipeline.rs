@@ -692,13 +692,11 @@ impl<'a> ContribPipeline<'a> {
             return Ok(result);
         }
 
-        // 1. Discover repos
-        let default_criteria = DiscoveryCriteria::default();
-        let criteria = criteria.unwrap_or(&default_criteria);
-
+        // 1. Discover repos. Without caller-supplied criteria, discovery uses
+        // the `discovery:` config section (languages, star range, result cap).
         info!("🔍 Discovering repositories...");
         let discovery = RepoDiscovery::new(self.github, &self.config.discovery);
-        let repos = discovery.discover(Some(criteria)).await?;
+        let repos = discovery.discover(criteria).await?;
 
         if repos.is_empty() {
             warn!("No repositories found matching criteria");

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `contribai run`, `contribai profile` and scheduled runs now discover repositories using the
+  `discovery:` config section (`languages`, `stars_min`/`stars_max` or `stars_range`,
+  `max_results`). Previously they always searched hard-coded defaults (Python only, 50–10000
+  stars), regardless of configuration.
+- `contribai run --language` and `--stars` now narrow the search as documented. Previously both
+  were printed and then ignored. A malformed `--stars` (anything other than `MIN-MAX`) is
+  rejected before any API call.
+
 ## [7.0.0] - 2026-09-19
 
 ### Added
